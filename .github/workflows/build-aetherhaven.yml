@@ -1,4 +1,5 @@
-name: Build Aetherhaven (Android APK + Windows)
+concurrency:
+  name: Build Aetherhaven (Android APK + Windows)
 
 on:
   workflow_dispatch:
@@ -19,20 +20,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check project ZIP
-        id: project
         shell: bash
         run: |
           if [ ! -f Aetherhaven_Godot.zip ]; then
             echo 'Aetherhaven_Godot.zip was not found in the repository root.'
             exit 1
           fi
-          echo 'zip=Aetherhaven_Godot.zip' >> "$GITHUB_OUTPUT"
 
       - name: Extract project
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/aetherhaven"
-          unzip -q "${{ steps.project.outputs.zip }}" -d "$RUNNER_TEMP/aetherhaven"
+          unzip -q Aetherhaven_Godot.zip -d "$RUNNER_TEMP/aetherhaven"
           PROJECT_FILE="$(find "$RUNNER_TEMP/aetherhaven" -name project.godot -print -quit)"
           if [ -z "$PROJECT_FILE" ]; then
             echo 'project.godot was not found inside the ZIP.'
@@ -46,14 +45,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
+      - name: Configure Android SDK without obsolete tools package
         shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install \
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager was not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             'platform-tools' \
             'build-tools;36.1.0' \
             'platforms;android-36' \
@@ -77,21 +83,22 @@ jobs:
 
           curl -fL 'https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz' -o "$RUNNER_TEMP/templates.tpz"
           unzip -q "$RUNNER_TEMP/templates.tpz" -d "$RUNNER_TEMP/templates"
-          VERSION="$(cat "$RUNNER_TEMP/templates/version.txt" | tr -d '\r\n')"
-          if [ -z "$VERSION" ]; then
-            echo 'Could not read Godot export-template version.txt.'
+          VERSION="$(tr -d '\r\n' < "$RUNNER_TEMP/templates/version.txt")"
+          if [ -z "$VERSION" ] || [ ! -d "$RUNNER_TEMP/templates/templates" ]; then
+            echo 'Godot export template archive has an unexpected layout.'
+            find "$RUNNER_TEMP/templates" -maxdepth 2 -type f -o -type d
             exit 1
           fi
           mkdir -p "$HOME/.local/share/godot/export_templates/$VERSION"
-          cp -a "$RUNNER_TEMP/templates/." "$HOME/.local/share/godot/export_templates/$VERSION/"
+          cp -a "$RUNNER_TEMP/templates/templates/." "$HOME/.local/share/godot/export_templates/$VERSION/"
 
-          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF2
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
           export/android/android_sdk_path = "$ANDROID_HOME"
           export/android/java_sdk_path = "$JAVA_HOME"
-          EOF
+          EOF2
 
       - name: Create temporary Android debug signing key
         shell: bash
