@@ -1,5 +1,4 @@
-concurrency:
-  name: Build Aetherhaven (Android APK + Windows)
+name: Build Aetherhaven (Android APK + Windows)
 
 on:
   workflow_dispatch:
