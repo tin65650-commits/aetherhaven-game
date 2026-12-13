@@ -16,38 +16,40 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Check project ZIP
+      - name: Check and extract project ZIP
         shell: bash
         run: |
+          set -euo pipefail
           if [ ! -f Aetherhaven_Godot.zip ]; then
             echo 'Aetherhaven_Godot.zip was not found in the repository root.'
             exit 1
           fi
-
-      - name: Extract project
-        shell: bash
-        run: |
+          unzip -tq Aetherhaven_Godot.zip
           mkdir -p "$RUNNER_TEMP/aetherhaven"
           unzip -q Aetherhaven_Godot.zip -d "$RUNNER_TEMP/aetherhaven"
-          PROJECT_FILE="$(find "$RUNNER_TEMP/aetherhaven" -name project.godot -print -quit)"
-          if [ -z "$PROJECT_FILE" ]; then
-            echo 'project.godot was not found inside the ZIP.'
+          mapfile -t PROJECT_FILES < <(find "$RUNNER_TEMP/aetherhaven" -type f -name project.godot -print)
+          if [ "${#PROJECT_FILES[@]}" -ne 1 ]; then
+            echo "Expected exactly one project.godot in the ZIP; found ${#PROJECT_FILES[@]}."
+            find "$RUNNER_TEMP/aetherhaven" -maxdepth 4 -type f -name project.godot -print
             exit 1
           fi
-          echo "PROJECT_DIR=$(dirname "$PROJECT_FILE")" >> "$GITHUB_ENV"
+          PROJECT_DIR="$(dirname "${PROJECT_FILES[0]}")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Godot project found at: $PROJECT_DIR"
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK without obsolete tools package
+      - name: Configure Android SDK
         shell: bash
         run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)"
           if [ -z "$SDKMANAGER" ]; then
             echo "sdkmanager was not found under $SDK_ROOT/cmdline-tools"
@@ -62,15 +64,19 @@ jobs:
             'platform-tools' \
             'build-tools;36.1.0' \
             'platforms;android-36' \
-            'cmdline-tools;latest' \
             'ndk;29.0.14206865' \
             'cmake;3.22.1'
 
-      - name: Install Godot 4.8 and export templates
+      - name: Install Godot 4.8 and matching export templates
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/godot" "$RUNNER_TEMP/templates" "$HOME/.local/share/godot/export_templates" "$HOME/.config/godot"
-          curl -fL 'https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip' -o "$RUNNER_TEMP/godot.zip"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/godot" "$RUNNER_TEMP/templates" \
+            "$HOME/.local/share/godot/export_templates" "$HOME/.config/godot"
+
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            'https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip' \
+            --output "$RUNNER_TEMP/godot.zip"
           unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
           GODOT_BIN="$(find "$RUNNER_TEMP/godot" -type f -name 'Godot_v4.8-stable_linux.x86_64' -print -quit)"
           if [ -z "$GODOT_BIN" ]; then
@@ -79,17 +85,34 @@ jobs:
           fi
           chmod +x "$GODOT_BIN"
           echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
+          "$GODOT_BIN" --headless --version
 
-          curl -fL 'https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz' -o "$RUNNER_TEMP/templates.tpz"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            'https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz' \
+            --output "$RUNNER_TEMP/templates.tpz"
           unzip -q "$RUNNER_TEMP/templates.tpz" -d "$RUNNER_TEMP/templates"
-          VERSION="$(tr -d '\r\n' < "$RUNNER_TEMP/templates/version.txt")"
-          if [ -z "$VERSION" ] || [ ! -d "$RUNNER_TEMP/templates/templates" ]; then
-            echo 'Godot export template archive has an unexpected layout.'
-            find "$RUNNER_TEMP/templates" -maxdepth 2 -type f -o -type d
+
+          # The TPZ archive contains templates/version.txt, not version.txt at its root.
+          TEMPLATE_VERSION_FILE="$(find "$RUNNER_TEMP/templates" -type f -name version.txt -print -quit)"
+          if [ -z "$TEMPLATE_VERSION_FILE" ]; then
+            echo 'version.txt was not found in the Godot export template archive.'
+            find "$RUNNER_TEMP/templates" -maxdepth 3 -print | head -100
             exit 1
           fi
-          mkdir -p "$HOME/.local/share/godot/export_templates/$VERSION"
-          cp -a "$RUNNER_TEMP/templates/templates/." "$HOME/.local/share/godot/export_templates/$VERSION/"
+          TEMPLATE_DIR="$(dirname "$TEMPLATE_VERSION_FILE")"
+          VERSION="$(tr -d '\r\n' < "$TEMPLATE_VERSION_FILE")"
+          if [ -z "$VERSION" ]; then
+            echo 'Godot export template version.txt is empty.'
+            exit 1
+          fi
+
+          EXPORT_TEMPLATES_DIR="$HOME/.local/share/godot/export_templates/$VERSION"
+          mkdir -p "$EXPORT_TEMPLATES_DIR"
+          cp -a "$TEMPLATE_DIR/." "$EXPORT_TEMPLATES_DIR/"
+          test -s "$EXPORT_TEMPLATES_DIR/version.txt"
+          test -s "$EXPORT_TEMPLATES_DIR/android_debug.apk"
+          test -s "$EXPORT_TEMPLATES_DIR/windows_release_x86_64.exe"
+          echo "Installed Godot export templates: $VERSION"
 
           cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF2
           [gd_resource type="EditorSettings" format=3]
@@ -99,9 +122,29 @@ jobs:
           export/android/java_sdk_path = "$JAVA_HOME"
           EOF2
 
+      - name: Verify project export presets
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRESETS_FILE="$PROJECT_DIR/export_presets.cfg"
+          if [ ! -f "$PRESETS_FILE" ]; then
+            echo 'export_presets.cfg is missing from the Godot project.'
+            echo 'Add Android and Windows Desktop export presets in Godot, then include this file in Aetherhaven_Godot.zip.'
+            exit 1
+          fi
+          if ! grep -Fq 'name="Android"' "$PRESETS_FILE"; then
+            echo 'The Android export preset named "Android" is missing.'
+            exit 1
+          fi
+          if ! grep -Fq 'name="Windows Desktop"' "$PRESETS_FILE"; then
+            echo 'The Windows export preset named "Windows Desktop" is missing.'
+            exit 1
+          fi
+
       - name: Create temporary Android debug signing key
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.android"
           keytool -genkeypair -v \
             -keystore "$HOME/.android/debug.keystore" \
@@ -120,24 +163,29 @@ jobs:
       - name: Import and check Godot project
         shell: bash
         run: |
+          set -euo pipefail
           "$GODOT_BIN" --headless --editor --path "$PROJECT_DIR" --import --quit
 
       - name: Export Android APK
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/build/android"
-          "$GODOT_BIN" --headless --path "$PROJECT_DIR" --export-debug 'Android' "$GITHUB_WORKSPACE/build/android/Aetherhaven.apk"
+          "$GODOT_BIN" --headless --path "$PROJECT_DIR" \
+            --export-debug 'Android' "$GITHUB_WORKSPACE/build/android/Aetherhaven.apk"
           test -s "$GITHUB_WORKSPACE/build/android/Aetherhaven.apk"
 
       - name: Export Windows PC build
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/build/windows"
-          "$GODOT_BIN" --headless --path "$PROJECT_DIR" --export-release 'Windows Desktop' "$GITHUB_WORKSPACE/build/windows/Aetherhaven.exe"
+          "$GODOT_BIN" --headless --path "$PROJECT_DIR" \
+            --export-release 'Windows Desktop' "$GITHUB_WORKSPACE/build/windows/Aetherhaven.exe"
           test -s "$GITHUB_WORKSPACE/build/windows/Aetherhaven.exe"
 
       - name: Upload APK and Windows build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Aetherhaven-Android-APK-and-Windows-Build
           path: |
@@ -147,13 +195,14 @@ jobs:
           retention-days: 14
 
       - name: Publish direct-download APK and Windows release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: aetherhaven-latest
           name: Aetherhaven latest build
           target_commitish: main
           prerelease: true
           overwrite_files: true
+          fail_on_unmatched_files: true
           files: |
             build/android/Aetherhaven.apk
             build/windows/*
